@@ -1451,15 +1451,6 @@ pub struct SparkConnectClient {
     /// The settings of the plan compression of the client as PySpark's client keeps them, of its
     /// lookup or of a binding, shared by its clones (see [`PlanCompressionSettings`]).
     plan_compression_settings: std::sync::Arc<std::sync::Mutex<Option<PlanCompressionSettings>>>,
-    /// Whether the server is Spark 3.x, whose plans [`crate::legacy::downgrade_plan`] rewrites:
-    /// None until the lookup of the plan compression fails and the version is asked. Shared by the
-    /// clones of the client.
-    legacy_server: std::sync::Arc<std::sync::Mutex<Option<bool>>>,
-    /// Set when the lookup of the plan compression failed with an answer of the server, which a
-    /// 3.5 server gives: the version is asked once a plan holds what a 3.5 server reads
-    /// differently (see [`crate::legacy::needs_downgrade`]), so that other plans send what they
-    /// always did.
-    legacy_suspect: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// Whether [`SparkConnectClient::close`] closed the channel of a client, which its clones share,
@@ -1992,8 +1983,6 @@ impl SparkConnectClient {
             releases: Default::default(),
             plan_compression: Default::default(),
             plan_compression_settings: Default::default(),
-            legacy_server: Default::default(),
-            legacy_suspect: Default::default(),
         })
     }
 
@@ -2355,8 +2344,6 @@ impl SparkConnectClient {
             releases: Default::default(),
             plan_compression: Default::default(),
             plan_compression_settings: Default::default(),
-            legacy_server: Default::default(),
-            legacy_suspect: Default::default(),
         }
     }
 
@@ -3206,62 +3193,11 @@ impl SparkConnectClient {
                     }
                     return Ok(PlanCompression::Disabled);
                 }
-                // A 3.5 server has no such conf and fails the read. Its version is asked when a
-                // plan needs it, not now: a server that did not answer is not asked at all.
-                let answered = error.grpc_code().is_some_and(|code| {
-                    ![
-                        tonic::Code::Unavailable as i32,
-                        tonic::Code::DeadlineExceeded as i32,
-                        tonic::Code::Cancelled as i32,
-                    ]
-                    .contains(&code)
-                });
-                if answered {
-                    self.legacy_suspect
-                        .store(true, std::sync::atomic::Ordering::SeqCst);
-                }
                 return self.plan_compression_after_error(error, None).await;
             }
         };
         self.keep_plan_compression_of(looked_up, read);
         Ok(looked_up)
-    }
-
-    /// Whether the server is Spark 3.x (see [`crate::legacy`]), as far as it is known: a server
-    /// whose plan compression read worked, or whose version could not be read, is not.
-    pub fn server_is_legacy(&self) -> bool {
-        (*self.legacy_server.lock().unwrap_or_else(|e| e.into_inner())).unwrap_or(false)
-    }
-
-    /// Whether the server is Spark 3.x, asking it when that is not known yet. A failed ask is a
-    /// server that is not.
-    pub async fn probe_legacy_server(&self) -> bool {
-        let known = *self.legacy_server.lock().unwrap_or_else(|e| e.into_inner());
-        if known.is_none() {
-            self.detect_legacy_server().await;
-        }
-        self.server_is_legacy()
-    }
-
-    /// Ask the server for its version, once the read of its plan compression failed, and keep
-    /// whether it is 3.x. A failed ask keeps nothing: the server is taken for a current one.
-    async fn detect_legacy_server(&self) {
-        let mut request = AnalyzePlanRequest::default();
-        request.analyze = Some(Analyze::SparkVersion(
-            spark_connect_proto::analyze_plan_request::SparkVersion {},
-        ));
-        let Ok(response) = self
-            .analyze_plan_as_is(request, crate::client_log::AnalysisLog::Silent)
-            .await
-        else {
-            return;
-        };
-        if let Some(spark_connect_proto::analyze_plan_response::Result::SparkVersion(version)) =
-            response.result
-        {
-            *self.legacy_server.lock().unwrap_or_else(|e| e.into_inner()) =
-                Some(crate::legacy::is_legacy_version(&version.version));
-        }
     }
 
     /// Keep `looked_up` as the plan compression of this client, for its later plans, of the
@@ -3409,24 +3345,7 @@ impl SparkConnectClient {
     /// Compress `plan` as the plan compression of this client asks, with what PySpark's
     /// `_try_compress_and_set_plan` logs of it, whose error fails the call there.
     async fn compress_plan(&self, plan: &mut Plan) -> Result<()> {
-        let compression = self.plan_compression().await?;
-        let unknown = self
-            .legacy_server
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_none();
-        if unknown
-            && self
-                .legacy_suspect
-                .load(std::sync::atomic::Ordering::SeqCst)
-            && crate::legacy::needs_downgrade(plan)
-        {
-            self.detect_legacy_server().await;
-        }
-        if self.server_is_legacy() {
-            return crate::legacy::downgrade_plan(plan);
-        }
-        if let PlanCompression::Zstd { threshold } = compression {
+        if let PlanCompression::Zstd { threshold } = self.plan_compression().await? {
             for logged in compress_over_threshold(plan, threshold) {
                 crate::client_log::logged(crate::client_log::Level::Debug, || {
                     crate::client_log::Message::Text(logged)
@@ -5062,15 +4981,7 @@ impl SparkConnectClient {
                         .map(Response::into_inner)
                 }
             })
-            .await;
-        let response = match response {
-            Ok(response) => response,
-            // A 3.5 server has no ReleaseSession: its sessions end with their timeout.
-            Err(error) if error.grpc_code() == Some(tonic::Code::Unimplemented as i32) => {
-                return Ok(())
-            }
-            Err(error) => return Err(error),
-        };
+            .await?;
         self.verify_response(&response.session_id, &response.server_side_session_id)
     }
 
